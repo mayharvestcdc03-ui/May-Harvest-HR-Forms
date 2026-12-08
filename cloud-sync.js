@@ -14,22 +14,36 @@
 
   const STORAGE_KEY = 'mhc_hr_forms_v1';
   const RENDER_SYNC_ENDPOINT = '/api/sync';
-  const SUPABASE_URL = 'https://svquyjpguhrmhzbgynsw.supabase.co';
-  const SUPABASE_KEY = 'sb_publishable_J6udCVSr_aA2_LYp5QcSGQ_hMFu_wMA';
+  const SUPABASE_URL = 'https://lcysyhklmwqgvnmxvfnn.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_ZH4P5PJw2bIt4ilD5uup6w_S6WBMjmM';
   const SUPABASE_ROOM = 'hr_forms';
-  const SYNC_INTERVAL_MS = 20000;
+  const SYNC_INTERVAL_MS = 60000;
   const DEBOUNCE_MS = 600;
 
   let supabaseClient = null;
   let isSyncing = false;
   let syncTimeout = null;
+  let lastServerUpdatedAt = '';
 
-  // Initialize Supabase Client
+  // Initialize Supabase Client + Realtime
   function initSupabase() {
     try {
       if (window.supabase && window.supabase.createClient) {
         supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
         console.log('[MHC HR] Supabase Cloud Database Client Initialized.');
+        if (supabaseClient.channel) {
+          supabaseClient
+            .channel('hr_forms_realtime')
+            .on('postgres_changes', {
+              event: '*',
+              schema: 'public',
+              table: 'party_sync',
+              filter: 'room=eq.' + SUPABASE_ROOM
+            }, () => {
+              pullDataFromClouds(true);
+            })
+            .subscribe();
+        }
       }
     } catch (e) {
       console.warn('[MHC HR] Supabase init skipped:', e.message);
@@ -70,7 +84,10 @@
             data: data,
             updated_at: data.lastUpdated
           });
-          if (!error) supaOk = true;
+          if (!error) {
+            supaOk = true;
+            lastServerUpdatedAt = data.lastUpdated;
+          }
         } catch (supaErr) {
           console.warn('[MHC HR] Supabase push error:', supaErr);
         }
@@ -102,8 +119,8 @@
     }
   }
 
-  // Pull data from Supabase first, fallback to Render
-  async function pullDataFromClouds() {
+  // Pull data from Supabase first (check ~50-byte updated_at before downloading full JSON), fallback to Render
+  async function pullDataFromClouds(forceFull) {
     if (isSyncing) return;
     isSyncing = true;
     let cloudData = null;
@@ -112,6 +129,19 @@
     // 1. Try Supabase
     if (supabaseClient) {
       try {
+        if (!forceFull && lastServerUpdatedAt) {
+          const { data: meta, error: metaErr } = await supabaseClient
+            .from('party_sync')
+            .select('updated_at')
+            .eq('room', SUPABASE_ROOM)
+            .maybeSingle();
+          if (!metaErr && meta && meta.updated_at && meta.updated_at === lastServerUpdatedAt) {
+            setCloudStatus(true, 'Supabase Cloud Connected');
+            isSyncing = false;
+            return;
+          }
+        }
+
         const { data, error } = await supabaseClient
           .from('party_sync')
           .select('data, updated_at')
@@ -119,6 +149,7 @@
           .maybeSingle();
 
         if (!error && data && data.data) {
+          if (data.updated_at) lastServerUpdatedAt = data.updated_at;
           cloudData = data.data;
           source = 'Supabase';
         }
@@ -200,36 +231,45 @@
   function loadSupabaseScript() {
     if (window.supabase) {
       initSupabase();
-      pullDataFromClouds();
+      pullDataFromClouds(true);
       return;
     }
     const script = document.createElement('script');
     script.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
     script.onload = () => {
       initSupabase();
-      pullDataFromClouds();
+      pullDataFromClouds(true);
     };
     script.onerror = () => {
       console.warn('[MHC HR] Could not load Supabase CDN, falling back to local/Render.');
-      pullDataFromClouds();
+      pullDataFromClouds(true);
     };
     document.head.appendChild(script);
   }
 
   window.MhcCloudSync = {
     push: schedulePushSync,
-    pull: pullDataFromClouds,
+    pull: function () { return pullDataFromClouds(true); },
     status: setCloudStatus
   };
+
+  function startWatchdog() {
+    setInterval(() => {
+      if (!document.hidden) pullDataFromClouds(false);
+    }, SYNC_INTERVAL_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pullDataFromClouds(false);
+    });
+  }
 
   // Run on load
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       loadSupabaseScript();
-      setInterval(pullDataFromClouds, SYNC_INTERVAL_MS);
+      startWatchdog();
     });
   } else {
     loadSupabaseScript();
-    setInterval(pullDataFromClouds, SYNC_INTERVAL_MS);
+    startWatchdog();
   }
 })();
